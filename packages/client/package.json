@@ -1,0 +1,19 @@
+{
+  "name": "@boson/client",
+  "version": "0.0.0",
+  "description": "Runtime do Boson no navegador.",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b"
+  }
+}

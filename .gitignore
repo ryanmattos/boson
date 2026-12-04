@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.tsbuildinfo
+profiles/
+bench/results/*.json
+!bench/results/.gitkeep
+.DS_Store

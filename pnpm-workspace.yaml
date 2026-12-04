@@ -1,0 +1,5 @@
+packages:
+  - packages/*
+  - bench/server
+  - bench/client
+  - bench/client/apps/*
