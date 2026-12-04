@@ -9,6 +9,9 @@
     },
     {
       "path": "./bench/server"
+    },
+    {
+      "path": "./bench/client"
     }
   ]
 }

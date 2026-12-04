@@ -1,0 +1,8 @@
+{
+  "name": "@boson/bench-client-svelte",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build" },
+  "dependencies": { "svelte": "^5.60.2" },
+  "devDependencies": { "@sveltejs/vite-plugin-svelte": "^7.3.3", "vite": "^8.4.1" }
+}
