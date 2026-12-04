@@ -9,7 +9,8 @@ Alvos (`bench/server/servers/`):
 | alvo | o que é |
 |---|---|
 | `node-http` | `node:http` puro, sem framework. Linha de base. |
-| `boson` | `@boson/server` |
+| `boson` | `@boson/server` sobre a camada nativa em Rust |
+| `boson-node` | `@boson/server` sobre `node:http` (mesma API, mede só o ganho da camada nativa) |
 | `fastify` | Fastify 5 |
 | `hono` | Hono 4 com `@hono/node-server` |
 | `uws` | uWebSockets.js (HTTP em C++). Mostra o que dá pra ganhar saindo do `node:http`. Dependência opcional. |
@@ -64,6 +65,29 @@ Métricas:
 Opções: `node bench/client/run.ts --apps vanilla,solid --ops create1k,swap --iterations 20 --cpu-throttle 4` (rode `pnpm --filter @boson/bench-client build` antes se mudou algum app).
 
 Limitação conhecida: o tempo é medido de dentro da página. O js-framework-benchmark oficial lê o trace do Chrome, que é mais preciso; dá pra evoluir pra isso quando precisarmos de mais resolução.
+
+## Camada nativa (passo 2a)
+
+Mesmo container de 4 vCPUs, 2 workers no gerador, 5 s por medição.
+
+Sem pipelining (100 conexões):
+
+| alvo | plaintext req/s | json req/s |
+|---|---:|---:|
+| boson (nativo) | 125,395 | 112,870 |
+| uws | 119,328 | 116,499 |
+| fastify | 66,634 | 56,883 |
+| boson-node | 48,976 | 53,779 |
+
+Com `--pipelining 10`:
+
+| alvo | plaintext req/s | json req/s | RSS pico (MB) |
+|---|---:|---:|---:|
+| boson (nativo) | 339,123 | 320,896 | 86 |
+| uws | 320,128 | 302,605 | 73 |
+| fastify | 109,997 | 109,037 | 113 |
+
+O gerador de carga ficou saturado (cerca de 200% de CPU em 2 workers) nos dois alvos nativos, então a diferença entre Boson e uWS aqui está dentro do ruído: o que dá pra afirmar é que os dois estão no mesmo patamar, cerca de 2,5x a 3x acima do Fastify. Para separar os dois é preciso um gerador nativo (`oha`, `wrk`) em outra máquina.
 
 ## Primeiros resultados (linha de base)
 

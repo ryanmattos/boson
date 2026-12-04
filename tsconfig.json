@@ -2,6 +2,9 @@
   "files": [],
   "references": [
     {
+      "path": "./packages/native"
+    },
+    {
       "path": "./packages/server"
     },
     {

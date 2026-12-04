@@ -16,7 +16,7 @@ import autocannon from 'autocannon';
 import { scenarios } from './scenarios.ts';
 import type { ReadyMessage, StatsMessage } from './servers/_ipc.ts';
 
-const ALL_TARGETS = ['node-http', 'boson', 'fastify', 'hono', 'uws'] as const;
+const ALL_TARGETS = ['node-http', 'boson', 'boson-node', 'fastify', 'hono', 'uws'] as const;
 
 const { values } = parseArgs({
   options: {

@@ -1,0 +1,23 @@
+[package]
+name = "boson-native"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "Camada HTTP/1.1 nativa do Boson, rodando no event loop do Node (libuv) via N-API."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+httparse = "1.10.1"
+libc = "0.2.191"
+socket2 = { version = "0.6.5", features = ["all"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = "symbols"

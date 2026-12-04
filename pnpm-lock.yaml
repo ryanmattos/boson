@@ -90,7 +90,13 @@ importers:
 
   packages/client: {}
 
-  packages/server: {}
+  packages/native: {}
+
+  packages/server:
+    dependencies:
+      '@boson/native':
+        specifier: workspace:*
+        version: link:../native
 
 packages:
 

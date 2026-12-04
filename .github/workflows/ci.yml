@@ -15,7 +15,16 @@ jobs:
         with:
           node-version-file: .nvmrc
           cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/native
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @boson/native build
+      - run: cargo test --release
+        working-directory: packages/native
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build

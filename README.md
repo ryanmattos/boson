@@ -5,18 +5,21 @@ Framework web em TypeScript focado em desempenho extremo, no servidor (Node/V8) 
 
 ## Plano
 
-1. **Fundação e bancada de medição** (este passo): monorepo, TypeScript estrito, benchmarks de servidor e de client, scripts de profiling do V8.
-2. **Núcleo do servidor**: roteador em radix tree, pipeline de middlewares compilada, validação e serialização JSON geradas a partir de schema, tipagem de ponta a ponta.
+1. **Fundação e bancada de medição** (feito): monorepo, TypeScript estrito, benchmarks de servidor e de client, scripts de profiling do V8.
+2. **Núcleo do servidor**
+   - **2a. Camada HTTP nativa em Rust** (feito): `@boson/native`, sockets registrados direto no event loop do Node (libuv), sem `node:http`.
+   - **2b.** Roteador em radix tree, pipeline de middlewares compilada, validação e serialização JSON geradas a partir de schema, tipagem de ponta a ponta, tudo em TypeScript em cima da 2a.
 3. **Núcleo do client**: reatividade fina com signals, templates compilados direto para operações no DOM (sem virtual DOM), roteador no client.
-4. **Nativo onde o profiling mandar**: Rust via napi-rs (servidor) ou WebAssembly (client) só nos pontos quentes, sempre comparando com a versão em TypeScript.
+4. **Nativo onde o profiling mandar**: mais Rust (servidor) ou WebAssembly (client) só nos pontos quentes, sempre comparando com a versão em TypeScript.
 
-O projeto continua primariamente em TypeScript; código nativo só entra quando uma medição justificar.
+O projeto continua primariamente em TypeScript; código nativo só entra quando uma medição justificar. A camada HTTP foi adiantada porque o benchmark mostrou que quase todo o custo dos frameworks sobre `node:http` está no próprio `node:http`.
 
 ## Estrutura
 
 ```
 packages/
-  server/        @boson/server  (por enquanto: esqueleto com rotas estáticas)
+  native/        @boson/native  camada HTTP/1.1 em Rust (N-API + libuv), ver packages/native/README.md
+  server/        @boson/server  API do framework (por enquanto rotas estáticas), sobre a camada nativa ou node:http
   client/        @boson/client  (reservado para o passo 3)
 bench/
   server/        benchmark HTTP (Boson x node:http x Fastify x Hono x uWebSockets.js) e profiling do V8
@@ -28,10 +31,11 @@ docs/
 
 ## Começando
 
-Requisitos: Node 26.14+ (veja `.nvmrc`) e pnpm 10 (`corepack enable`).
+Requisitos: Node 26.14+ (veja `.nvmrc`), pnpm 10 (`corepack enable`) e Rust estável (`rustup`), para compilar a camada nativa.
 
 ```sh
 pnpm install
+pnpm --filter @boson/native build   # compila o Rust e gera packages/native/boson.node
 pnpm typecheck        # TypeScript 7, modo estrito máximo
 pnpm test             # node:test, roda os .ts direto (type stripping do Node)
 pnpm build            # gera dist/ dos pacotes

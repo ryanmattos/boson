@@ -5,3 +5,5 @@ profiles/
 bench/results/*.json
 !bench/results/.gitkeep
 .DS_Store
+target/
+*.node
