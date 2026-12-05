@@ -17,7 +17,7 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
           await new Promise((r) => setTimeout(r, 5));
           return { async: true };
         })
-        .get('/headers', (ctx) => ({ ua: ctx.header('X-Test'), all: ctx.headers()['x-test'], q: ctx.query }))
+        .get('/headers', (ctx) => ({ ua: ctx.header('X-Test'), all: ctx.headers()['x-test'], q: ctx.querystring, a: ctx.query['a'] }))
         .get('/late-header', async (ctx) => {
           await new Promise((r) => setTimeout(r, 5));
           return ctx.header('x-test') ?? 'sumiu';
@@ -25,7 +25,7 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
         .get('/throws', () => {
           throw new Error('de propósito');
         })
-        .post('/echo', async (ctx) => new TextDecoder().decode(await ctx.body()))
+        .post('/echo', async (ctx) => new TextDecoder().decode(await ctx.rawBody()))
         .listen(0, '127.0.0.1');
       base = `http://127.0.0.1:${server.port}`;
     });
@@ -65,7 +65,7 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
 
     it('lê headers e query', async () => {
       const res = await fetch(`${base}/headers?a=b`, { headers: { 'x-test': 'olá' } });
-      assert.deepEqual(await res.json(), { ua: 'olá', all: 'olá', q: 'a=b' });
+      assert.deepEqual(await res.json(), { ua: 'olá', all: 'olá', q: 'a=b', a: 'b' });
     });
 
     it('lê headers depois de um await', async () => {
