@@ -1,0 +1,20 @@
+{
+  "name": "@boson/native",
+  "version": "0.0.0",
+  "description": "Camada HTTP/1.1 nativa (Rust) do Boson, rodando no event loop do Node.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "boson.node"],
+  "scripts": {
+    "build": "node build.ts && tsc -b",
+    "build:debug": "node build.ts --debug",
+    "test:rust": "cargo test --release"
+  }
+}

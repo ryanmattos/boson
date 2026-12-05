@@ -1,0 +1,12 @@
+{
+  "name": "@boson/bench-client",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r --filter './apps/*' build",
+    "bench": "pnpm build && node run.ts"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}

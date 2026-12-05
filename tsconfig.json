@@ -1,0 +1,20 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./packages/native"
+    },
+    {
+      "path": "./packages/server"
+    },
+    {
+      "path": "./packages/client"
+    },
+    {
+      "path": "./bench/server"
+    },
+    {
+      "path": "./bench/client"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "@boson/bench-server",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@boson/server": "workspace:*",
+    "@hono/node-server": "^2.1.11",
+    "autocannon": "^9.0.0",
+    "fastify": "^5.12.8",
+    "hono": "^4.13.23"
+  },
+  "optionalDependencies": {
+    "uWebSockets.js": "github:uNetworking/uWebSockets.js#v20.72.0"
+  },
+  "devDependencies": {
+    "@types/autocannon": "^7.12.7"
+  }
+}

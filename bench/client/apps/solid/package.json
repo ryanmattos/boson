@@ -1,0 +1,13 @@
+{
+  "name": "@boson/bench-client-solid",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build" },
+  "dependencies": { "@solidjs/web": "^2.0.4", "solid-js": "^2.0.4" },
+  "devDependencies": {
+    "@babel/core": "^7.28.0",
+    "@solidjs/babel-plugin": "^2.0.0",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "vite": "^8.4.1"
+  }
+}

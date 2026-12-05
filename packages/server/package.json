@@ -1,0 +1,24 @@
+{
+  "name": "@boson/server",
+  "version": "0.0.0",
+  "description": "N\u00facleo HTTP do Boson (servidor).",
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "development": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b"
+  },
+  "dependencies": {
+    "@boson/native": "workspace:*"
+  }
+}
