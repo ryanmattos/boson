@@ -4,6 +4,7 @@
 //! por `server.end(conn, seq, status, headers, body)`, que pode ser chamado na
 //! hora (caminho rápido) ou depois (handlers assíncronos).
 
+mod chunked;
 mod date;
 mod ffi;
 mod server;
@@ -106,7 +107,9 @@ unsafe extern "C" fn js_listen(env: napi_env, info: napi_callback_info) -> napi_
 unsafe extern "C" fn js_close(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         let ([], server) = args::<0>(env, info);
+        (*server).js_depth += 1;
         Server::close(server);
+        (*server).js_depth -= 1;
         undefined(env)
     }
 }
@@ -191,6 +194,85 @@ unsafe extern "C" fn js_body(env: napi_env, info: napi_callback_info) -> napi_va
     }
 }
 
+unsafe extern "C" fn js_write_head(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([key, seq, status, headers], server) = args::<4>(env, info);
+        (*server).js_depth += 1;
+        let ok = server::write_head_stream(
+            server,
+            f64_arg(env, key),
+            u32_arg(env, seq),
+            u32_arg(env, status),
+            headers,
+        );
+        (*server).js_depth -= 1;
+        let mut v = ptr::null_mut();
+        napi_get_boolean(env, ok, &mut v);
+        v
+    }
+}
+
+unsafe extern "C" fn js_write(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([key, seq, chunk], server) = args::<3>(env, info);
+        (*server).js_depth += 1;
+        let r = server::write_chunk(server, f64_arg(env, key), u32_arg(env, seq), chunk);
+        (*server).js_depth -= 1;
+        let mut v = ptr::null_mut();
+        napi_create_double(env, r as f64, &mut v);
+        v
+    }
+}
+
+unsafe extern "C" fn js_abort(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([key], server) = args::<1>(env, info);
+        (*server).js_depth += 1;
+        let ok = server::abort(server, f64_arg(env, key));
+        (*server).js_depth -= 1;
+        let mut v = ptr::null_mut();
+        napi_get_boolean(env, ok, &mut v);
+        v
+    }
+}
+
+unsafe extern "C" fn js_set_event_handler(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([f], server) = args::<1>(env, info);
+        let mut kind = 0;
+        napi_typeof(env, f, &mut kind);
+        if kind != NAPI_FUNCTION {
+            return throw(env, "setEventHandler espera uma função");
+        }
+        (*server).set_event_handler(f);
+        undefined(env)
+    }
+}
+
+unsafe extern "C" fn js_set_timeouts(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([keep_alive, request, write], server) = args::<3>(env, info);
+        let ms = |v| {
+            let n = f64_arg(env, v);
+            if n.is_finite() && n >= 0.0 {
+                Some(n as u64)
+            } else {
+                None
+            }
+        };
+        if let Some(n) = ms(keep_alive) {
+            (*server).keep_alive_ms = n;
+        }
+        if let Some(n) = ms(request) {
+            (*server).request_ms = n;
+        }
+        if let Some(n) = ms(write) {
+            (*server).write_ms = n;
+        }
+        undefined(env)
+    }
+}
+
 unsafe extern "C" fn js_register_headers(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         let ([block], server) = args::<1>(env, info);
@@ -254,6 +336,23 @@ unsafe extern "C" fn js_create_server(env: napi_env, info: napi_callback_info) -
             obj,
             cstr!("registerHeaders"),
             Some(js_register_headers),
+            server,
+        );
+        method(env, obj, cstr!("writeHead"), Some(js_write_head), server);
+        method(env, obj, cstr!("write"), Some(js_write), server);
+        method(env, obj, cstr!("abort"), Some(js_abort), server);
+        method(
+            env,
+            obj,
+            cstr!("setEventHandler"),
+            Some(js_set_event_handler),
+            server,
+        );
+        method(
+            env,
+            obj,
+            cstr!("setTimeouts"),
+            Some(js_set_timeouts),
             server,
         );
         obj

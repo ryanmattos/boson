@@ -6,6 +6,7 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
   describe(`@boson/server (${transport})`, () => {
     let server: RunningServer;
     let base: string;
+    const stopped = Promise.withResolvers<void>();
 
     before(async () => {
       server = await boson({ transport })
@@ -26,6 +27,32 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
           throw new Error('de propósito');
         })
         .post('/echo', async (ctx) => new TextDecoder().decode(await ctx.rawBody()))
+        .get('/stream', () =>
+          (async function* () {
+            for (let i = 0; i < 3; i++) {
+              await new Promise((r) => setTimeout(r, 2));
+              yield `linha ${i}\n`;
+            }
+          })(),
+        )
+        .get('/big', () => {
+          const chunk = new Uint8Array(64 * 1024).fill(97);
+          return (async function* () {
+            for (let i = 0; i < 128; i++) yield chunk; // 8 MiB: passa pelo backpressure
+          })();
+        })
+        .get('/endless', () =>
+          (async function* () {
+            try {
+              for (let i = 0; ; i++) {
+                yield 'x'.repeat(16 * 1024);
+                await new Promise((r) => setTimeout(r, 1));
+              }
+            } finally {
+              stopped.resolve();
+            }
+          })(),
+        )
         .listen(0, '127.0.0.1');
       base = `http://127.0.0.1:${server.port}`;
     });
@@ -88,6 +115,30 @@ for (const transport of ['native', 'node'] as const satisfies readonly Transport
       } finally {
         console.error = original;
       }
+    });
+
+    it('faz streaming de async generator', async () => {
+      const res = await fetch(`${base}/stream`);
+      assert.equal(res.headers.get('content-type'), 'application/octet-stream');
+      assert.equal(await res.text(), 'linha 0\nlinha 1\nlinha 2\n');
+    });
+
+    it('stream grande com backpressure chega inteiro', async () => {
+      const buf = new Uint8Array(await (await fetch(`${base}/big`)).arrayBuffer());
+      assert.equal(buf.length, 8 * 1024 * 1024);
+      assert.equal(buf[buf.length - 1], 97);
+    });
+
+    it('para o generator quando o cliente desconecta', async () => {
+      const ac = new AbortController();
+      const res = await fetch(`${base}/endless`, { signal: ac.signal });
+      const reader = res.body!.getReader();
+      await reader.read();
+      ac.abort();
+      await Promise.race([
+        stopped.promise,
+        new Promise((_, rej) => setTimeout(() => rej(new Error('generator não parou')), 3_000)),
+      ]);
     });
 
     it('devolve 404 para rota desconhecida', async () => {

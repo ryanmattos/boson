@@ -157,7 +157,10 @@ pub type uv_handle_t = c_void;
 pub type uv_poll_cb = unsafe extern "C" fn(handle: *mut uv_handle_t, status: c_int, events: c_int);
 pub type uv_close_cb = unsafe extern "C" fn(handle: *mut uv_handle_t);
 
+pub type uv_timer_cb = unsafe extern "C" fn(handle: *mut uv_handle_t);
+
 pub const UV_POLL: c_int = 8;
+pub const UV_TIMER: c_int = 13;
 pub const UV_READABLE: c_int = 1;
 pub const UV_WRITABLE: c_int = 2;
 
@@ -167,19 +170,43 @@ unsafe extern "C" {
     pub fn uv_poll_start(handle: *mut uv_handle_t, events: c_int, cb: uv_poll_cb) -> c_int;
     pub fn uv_poll_stop(handle: *mut uv_handle_t) -> c_int;
     pub fn uv_close(handle: *mut uv_handle_t, cb: Option<uv_close_cb>);
+    pub fn uv_handle_get_type(handle: *const uv_handle_t) -> c_int;
+    pub fn uv_timer_init(lp: *mut uv_loop_t, handle: *mut uv_handle_t) -> c_int;
+    pub fn uv_timer_start(
+        handle: *mut uv_handle_t,
+        cb: uv_timer_cb,
+        timeout: u64,
+        repeat: u64,
+    ) -> c_int;
+    pub fn uv_timer_stop(handle: *mut uv_handle_t) -> c_int;
+    pub fn uv_unref(handle: *mut uv_handle_t);
+    pub fn uv_now(lp: *const uv_loop_t) -> u64;
 }
 
-/// Aloca um uv_poll_t do tamanho que a libuv em uso informa.
-pub unsafe fn alloc_poll() -> *mut uv_handle_t {
-    let size = unsafe { uv_handle_size(UV_POLL) };
-    let layout = std::alloc::Layout::from_size_align(size, 16).expect("layout uv_poll_t");
+/// Aloca um handle da libuv (uv_poll_t, uv_timer_t...) do tamanho que a libuv em uso informa.
+pub unsafe fn alloc_handle(kind: c_int) -> *mut uv_handle_t {
+    let size = unsafe { uv_handle_size(kind) };
+    let layout = std::alloc::Layout::from_size_align(size, 16).expect("layout uv handle");
     unsafe { std::alloc::alloc_zeroed(layout) as *mut uv_handle_t }
 }
 
-/// Callback de uv_close que libera a memória alocada por `alloc_poll`.
-pub unsafe extern "C" fn free_poll(handle: *mut uv_handle_t) {
-    let size = unsafe { uv_handle_size(UV_POLL) };
-    let layout = std::alloc::Layout::from_size_align(size, 16).expect("layout uv_poll_t");
+pub unsafe fn alloc_poll() -> *mut uv_handle_t {
+    unsafe { alloc_handle(UV_POLL) }
+}
+
+/// Callback de uv_close que libera a memória alocada por `alloc_handle`.
+pub unsafe extern "C" fn free_handle(handle: *mut uv_handle_t) {
+    let size = unsafe { uv_handle_size(uv_handle_get_type(handle)) };
+    let layout = std::alloc::Layout::from_size_align(size, 16).expect("layout uv handle");
+    unsafe { std::alloc::dealloc(handle as *mut u8, layout) };
+}
+
+pub use free_handle as free_poll;
+
+/// Libera um handle que nunca chegou a ser inicializado (sem passar por uv_close).
+pub unsafe fn dealloc_handle(handle: *mut uv_handle_t, kind: c_int) {
+    let size = unsafe { uv_handle_size(kind) };
+    let layout = std::alloc::Layout::from_size_align(size, 16).expect("layout uv handle");
     unsafe { std::alloc::dealloc(handle as *mut u8, layout) };
 }
 

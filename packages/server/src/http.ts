@@ -1,7 +1,14 @@
 /** Respostas com status/headers explícitos e erros HTTP. */
 import type { Issue } from './schema.ts';
 
-export type Body = string | Uint8Array | object | undefined | void;
+/** Pedaços de um stream: texto ou bytes. */
+export type Chunk = string | Uint8Array;
+/** Async iterable (async generator, ReadableStream...) vira resposta em streaming. */
+export type Body = string | Uint8Array | AsyncIterable<Chunk> | object | undefined | void;
+
+export function isAsyncIterable(v: unknown): v is AsyncIterable<Chunk> {
+  return typeof v === 'object' && v !== null && typeof (v as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function';
+}
 
 export class Reply {
   readonly status: number;
