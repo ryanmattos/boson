@@ -1,0 +1,8 @@
+{
+  "name": "@boson/bench-client-boson",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build" },
+  "dependencies": { "@boson/client": "workspace:*" },
+  "devDependencies": { "vite": "^8.4.1" }
+}

@@ -6,7 +6,8 @@
     "declaration": false,
     "declarationMap": false,
     "isolatedDeclarations": false,
-    "types": ["node"]
+    "types": ["node"],
+    "lib": ["esnext", "dom", "dom.iterable"]
   },
   "include": ["packages/*/test"]
 }
