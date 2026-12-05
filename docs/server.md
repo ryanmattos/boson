@@ -45,10 +45,30 @@ const res = await app.inject('GET', '/users/42'); // sem rede, útil em testes
 | objeto / array | 200 JSON (com o serializador do schema `response`, se houver) |
 | `Uint8Array` | 200 `application/octet-stream` |
 | `undefined` | 204 |
+| async iterable (async generator, `ReadableStream`) | 200 em streaming (`transfer-encoding: chunked`), com backpressure; para o generator se o cliente desconectar |
 | `reply(status, body, headers)` | status e headers explícitos |
 | `throw new HttpError(status, msg)` | `{"error": msg}` com o status |
 | erro de validação | 400 `{"error": "Requisição inválida", "issues": [{ "in": "body", "path": "email", "message": "e-mail inválido" }]}` |
 | qualquer outro erro | 500, com o erro no `console.error` |
+
+## Streaming
+
+```ts
+app.get('/eventos', () =>
+  reply(200, (async function* () {
+    for (let i = 0; ; i++) {
+      yield `data: ${i}\n\n`;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  })(), { 'content-type': 'text/event-stream' }),
+);
+```
+
+Se o cliente desconectar, o `finally` do generator roda. Se o generator lançar erro no meio, a conexão é cortada (o status 200 já saiu, então é a única forma honesta de avisar o cliente).
+
+## Timeouts
+
+`boson({ keepAliveTimeout: 5000, requestTimeout: 30000, writeTimeout: 60000 })`, em ms, 0 desliga. `requestTimeout` é o tempo para o request chegar inteiro (cabeçalho e corpo): responde 408 e protege contra slowloris.
 
 ## Middlewares
 

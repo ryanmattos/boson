@@ -17,12 +17,15 @@ socket ──uv_poll──▶ read() ──httparse──▶ handler JS (síncro
 - **`Date` em cache**, recalculado no máximo uma vez por segundo.
 - **N-API e libuv declaradas à mão** (`src/ffi.rs`), sem napi-rs: fica explícito o custo de cada chamada.
 
+- **Corpo chunked decodificado no lugar.** Primeiro confere se o corpo chegou inteiro sem mexer em nada; depois junta os pedaços no próprio buffer de entrada (o decodificado é sempre menor), sem alocar. `Content-Length` junto com `Transfer-Encoding` é recusado com 400 (vetor clássico de request smuggling), e `Expect: 100-continue` recebe o `100 Continue`.
+- **Streaming de resposta** com `writeHead` + `write` + `end`, em `transfer-encoding: chunked`. Respeita a ordem do pipelining (um stream que não está na frente acumula até chegar a vez). Backpressure: acima de 64 KiB pendentes, `write` devolve 0 e o Rust avisa o JS com um evento `drain` quando o buffer esvazia. Se a conexão cai no meio, o JS recebe um evento `close`.
+- **Timeouts num único timer de 500 ms** (com `uv_unref`, não segura o processo): keep-alive ocioso (5 s), request que não termina de chegar (30 s, responde 408, protege contra slowloris) e escrita parada porque o cliente não lê (60 s). Ajustáveis com `setTimeouts`.
+
 ## Limitações atuais
 
-- Corpo com `Transfer-Encoding: chunked` responde 501. Só `Content-Length`.
-- Respostas sempre com `Content-Length` (sem streaming).
 - Sem TLS, HTTP/2 ou WebSocket.
-- Sem timeouts de conexão ociosa ou de request lento.
+- Trailers de requests chunked são lidos e descartados.
+- O timer de timeouts percorre todas as conexões a cada 500 ms (O(n)); com dezenas de milhares de conexões, uma timer wheel seria melhor.
 - Linux e macOS (Windows não testado).
 
 ## Comandos

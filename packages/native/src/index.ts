@@ -21,13 +21,26 @@ export interface NativeServer {
   close(): void;
   /** Envia a resposta. Devolve false se a conexão já fechou ou o request já foi respondido. */
   end(conn: number, seq: number, status: number, headers?: number | string, body?: string | Uint8Array): boolean;
+  /**
+   * Começa uma resposta em streaming (`transfer-encoding: chunked`). Depois use
+   * `write` para cada pedaço e `end(conn, seq, 0)` para terminar.
+   */
+  writeHead(conn: number, seq: number, status: number, headers?: number | string): boolean;
+  /** Envia um pedaço do stream. 1 = pode continuar, 0 = espere o evento drain, -1 = conexão fechou. */
+  write(conn: number, seq: number, chunk: string | Uint8Array): 1 | 0 | -1;
+  /** Fecha a conexão na hora (erro no meio de um stream). */
+  abort(conn: number): boolean;
+  /** Eventos por conexão: 1 = drain (pode voltar a escrever), 2 = fechou com respostas pendentes. */
+  setEventHandler(handler: (type: 1 | 2, conn: number) => void): void;
+  /** Timeouts em ms (0 desliga): keep-alive ocioso (5s), request chegando (30s), escrita travada (60s). */
+  setTimeouts(keepAliveMs?: number, requestMs?: number, writeMs?: number): void;
   /** Registra um bloco fixo de headers (`"nome: valor\r\n..."`) e devolve o id para usar em `end`. */
   registerHeaders(block: string): number;
   /** Valor de um header (nome sem diferenciar maiúsculas), decodificado como latin1, igual ao node:http. */
   header(conn: number, seq: number, name: string): string | undefined;
   /** Todos os headers como lista plana: [nome1, valor1, nome2, valor2, ...], nomes em minúsculas. */
   headers(conn: number, seq: number): string[];
-  /** Corpo do request (só Content-Length; chunked ainda responde 501). */
+  /** Corpo do request (Content-Length ou chunked, já decodificado). */
   body(conn: number, seq: number): Buffer | undefined;
   /** Tamanho máximo do corpo em bytes (padrão 1 MiB). Acima disso: 413. */
   setMaxBody(bytes: number): void;
