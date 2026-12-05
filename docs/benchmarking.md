@@ -100,6 +100,16 @@ Depois das otimizações do caminho quente (headers pré-registrados, strings de
 
 Sem pipelining, os dois fazem exatamente as mesmas syscalls por request (um `read`, um `write`, e o `epoll_wait` dividido entre ~50 requests, conferido com `strace -c`), então o custo fica dominado pelo kernel e eles empatam. Com pipelining, onde o custo do JS e da N-API aparece mais, o Boson gasta de 6% a 8% menos CPU por request.
 
+Com o roteador do passo 2b (o Boson passa a ter o cenário `params`), `--pipelining 10`, µs de CPU por request, melhor de 2 rodadas:
+
+| cenário | boson | uws | fastify |
+|---|---:|---:|---:|
+| plaintext | 2.66 | 2.70 | 8.59 |
+| json | 2.71 | 2.83 | 9.28 |
+| params | 2.77 | 2.93 | 9.26 |
+
+O roteador, o contexto e a pipeline compilada custam cerca de 0,3 µs por request em relação à camada nativa crua, e o Boson continua no patamar do uWS (que não tem nada disso) e cerca de 3x mais eficiente que o Fastify.
+
 O gerador de carga ficou saturado (cerca de 200% de CPU em 2 workers) nos dois alvos nativos, então a diferença entre Boson e uWS aqui está dentro do ruído: o que dá pra afirmar é que os dois estão no mesmo patamar, cerca de 2,5x a 3x acima do Fastify. Para separar os dois é preciso um gerador nativo (`oha`, `wrk`) em outra máquina.
 
 ## Primeiros resultados (linha de base)
