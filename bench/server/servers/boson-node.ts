@@ -6,5 +6,6 @@ import { port, ready } from './_ipc.ts';
 await boson({ transport: 'node' })
   .get('/', () => TEXT_BODY)
   .get('/json', () => JSON_BODY)
+  .get('/users/:id', (ctx) => ({ id: ctx.params.id }))
   .listen(port());
-ready(['plaintext', 'json']);
+ready(['plaintext', 'json', 'params']);
