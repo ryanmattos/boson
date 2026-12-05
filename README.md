@@ -9,7 +9,7 @@ Framework web em TypeScript focado em desempenho extremo, no servidor (Node/V8) 
 2. **Núcleo do servidor**
    - **2a. Camada HTTP nativa em Rust** (feito): `@boson/native`, sockets registrados direto no event loop do Node (libuv), sem `node:http`.
    - **2b. Roteador, middlewares e validação** (feito): roteador com parâmetros e curinga, middlewares compilados por rota, schemas tipados com validação e serialização geradas por código, tipos inferidos do caminho. Veja [docs/server.md](docs/server.md).
-3. **Núcleo do client**: reatividade fina com signals, templates compilados direto para operações no DOM (sem virtual DOM), roteador no client.
+3. **Núcleo do client** (feito): signals push-pull, templates `html` compilados uma vez para `<template>` + walker gerado (sem virtual DOM), listas com chave e reconciliação por LIS, roteador por History API. Veja [docs/client.md](docs/client.md).
 4. **Nativo onde o profiling mandar**: mais Rust (servidor) ou WebAssembly (client) só nos pontos quentes, sempre comparando com a versão em TypeScript.
 
 O projeto continua primariamente em TypeScript; código nativo só entra quando uma medição justificar. A camada HTTP foi adiantada porque o benchmark mostrou que quase todo o custo dos frameworks sobre `node:http` está no próprio `node:http`.
@@ -20,13 +20,14 @@ O projeto continua primariamente em TypeScript; código nativo só entra quando 
 packages/
   native/        @boson/native  camada HTTP/1.1 em Rust (N-API + libuv), ver packages/native/README.md
   server/        @boson/server  API do framework (rotas, middlewares, schemas), sobre a camada nativa ou node:http
-  client/        @boson/client  (reservado para o passo 3)
+  client/        @boson/client  signals, templates compilados, listas e roteador no navegador
 bench/
   server/        benchmark HTTP (Boson x node:http x Fastify x Hono x uWebSockets.js) e profiling do V8
-  client/        benchmark de DOM (vanilla x Solid x Svelte), estilo js-framework-benchmark
+  client/        benchmark de DOM (vanilla x Boson x Solid x Svelte), estilo js-framework-benchmark
   results/       JSONs de cada rodada (ignorados pelo git)
 docs/
   server.md        guia da API do servidor e das decisões de desempenho
+  client.md        guia da API do client e primeiros números
   benchmarking.md  como medir, como ler os números e os primeiros resultados
 ```
 

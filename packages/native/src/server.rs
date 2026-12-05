@@ -6,6 +6,7 @@
 //! direto num buffer de saída por conexão e enviadas com um único `write` por
 //! rodada de leitura (o que também dá suporte natural a pipelining).
 
+use crate::chunked;
 use crate::date::DateCache;
 use crate::ffi::*;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -45,7 +46,21 @@ pub struct Server {
     current: Option<Current>,
     dispatching: bool,
     closed: bool,
+    /// > 0 quando estamos dentro de uma chamada vinda do JS (dá para chamar JS direto).
+    pub js_depth: u32,
+    /// `onEvent(tipo, conn)`: 1 = drain (pode voltar a escrever), 2 = conexão fechou.
+    events: napi_ref,
+    timer: *mut uv_handle_t,
+    /// Timeouts em ms (0 desliga).
+    pub keep_alive_ms: u64,
+    pub request_ms: u64,
+    pub write_ms: u64,
 }
+
+pub const EVENT_DRAIN: u32 = 1;
+pub const EVENT_CLOSE: u32 = 2;
+/// Acima disso de bytes esperando para sair, `write` pede para o JS esperar o drain.
+const HIGH_WATER: usize = 64 * 1024;
 
 /// Request sendo despachado agora, de forma síncrona: os bytes ainda estão em `inbuf`.
 #[derive(Clone, Copy)]
@@ -73,11 +88,21 @@ struct Conn {
     eof: bool,
     close_after_flush: bool,
     dead: bool,
+    /// Já mandamos `100 Continue` para o request que está chegando.
+    continue_sent: bool,
+    /// O JS recebeu "espere" num `write` e quer saber quando o buffer esvaziar.
+    want_drain: bool,
+    /// Última leitura ou escrita com progresso (ms, relógio do loop).
+    last_active: u64,
+    /// Quando começou o request que está chegando aos pedaços (0 = nenhum).
+    req_start: u64,
 }
 
 struct Pending {
     seq: u32,
     done: bool,
+    /// Resposta em streaming (chunked): cabeçalho já enviado, corpo vindo aos pedaços.
+    streaming: bool,
     close: bool,
     head_method: bool,
     bytes: Vec<u8>,
@@ -121,6 +146,12 @@ impl Server {
                 current: None,
                 dispatching: false,
                 closed: false,
+                js_depth: 0,
+                events: ptr::null_mut(),
+                timer: ptr::null_mut(),
+                keep_alive_ms: 5_000,
+                request_ms: 30_000,
+                write_ms: 60_000,
             })
         }
     }
@@ -150,12 +181,19 @@ impl Server {
         unsafe {
             let poll = alloc_poll();
             if uv_poll_init(server.lp, poll, sock.as_raw_fd()) != 0 {
-                free_poll(poll);
+                dealloc_handle(poll, UV_POLL);
                 return Err("uv_poll_init falhou".into());
             }
             set_handle_data(poll, this as *mut c_void);
             uv_poll_start(poll, UV_READABLE, on_listen);
             server.listen_poll = poll;
+
+            let timer = alloc_handle(UV_TIMER);
+            uv_timer_init(server.lp, timer);
+            set_handle_data(timer, this as *mut c_void);
+            uv_timer_start(timer, on_timer, 500, 500);
+            uv_unref(timer); // o timer sozinho não mantém o processo vivo
+            server.timer = timer;
         }
         server.listener = Some(sock);
         Ok(bound)
@@ -174,6 +212,13 @@ impl Server {
             }
             server.listen_poll = ptr::null_mut();
         }
+        if !server.timer.is_null() {
+            unsafe {
+                uv_timer_stop(server.timer);
+                uv_close(server.timer, Some(free_handle));
+            }
+            server.timer = ptr::null_mut();
+        }
         server.listener = None;
         for idx in 0..server.conns.len() as u32 {
             if server.conns[idx as usize].is_some() {
@@ -183,6 +228,19 @@ impl Server {
         unsafe {
             napi_delete_reference(server.env, server.handler);
             napi_delete_reference(server.env, server.resource);
+            if !server.events.is_null() {
+                napi_delete_reference(server.env, server.events);
+                server.events = ptr::null_mut();
+            }
+        }
+    }
+
+    pub unsafe fn set_event_handler(&mut self, f: napi_value) {
+        unsafe {
+            if !self.events.is_null() {
+                napi_delete_reference(self.env, self.events);
+            }
+            napi_create_reference(self.env, f, 1, &mut self.events);
         }
     }
 
@@ -278,7 +336,7 @@ unsafe fn add_conn(this: *mut Server, sock: Socket) {
     unsafe {
         let poll = alloc_poll();
         if uv_poll_init(server.lp, poll, sock.as_raw_fd()) != 0 {
-            free_poll(poll);
+            dealloc_handle(poll, UV_POLL);
             server.free.push(idx);
             return;
         }
@@ -297,6 +355,10 @@ unsafe fn add_conn(this: *mut Server, sock: Socket) {
             eof: false,
             close_after_flush: false,
             dead: false,
+            continue_sent: false,
+            want_drain: false,
+            last_active: uv_now(server.lp),
+            req_start: 0,
         });
         set_handle_data(poll, &mut *conn as *mut Conn as *mut c_void);
         uv_poll_start(poll, UV_READABLE, on_conn);
@@ -316,14 +378,24 @@ unsafe fn close_conn(this: *mut Server, idx: u32) {
         }
         return;
     }
+    let key = if (idx as usize) < server.gens.len() {
+        server.key(idx)
+    } else {
+        -1.0
+    };
     if let Some(conn) = server.conns.get_mut(idx as usize).and_then(Option::take) {
         unsafe {
             uv_poll_stop(conn.poll);
             uv_close(conn.poll, Some(free_poll));
         }
+        let had_pending = conn.pending.iter().any(|p| !p.done);
         drop(conn); // fecha o fd
         server.gens[idx as usize] = server.gens[idx as usize].wrapping_add(1) % (1 << 28);
         server.free.push(idx);
+        if had_pending {
+            // Avisa o JS (ex.: um stream em andamento precisa parar).
+            unsafe { emit(this, EVENT_CLOSE, key) };
+        }
     }
 }
 
@@ -370,10 +442,20 @@ unsafe extern "C" fn on_conn(handle: *mut uv_handle_t, status: c_int, events: c_
             ReadResult::Eof => conn.eof = true,
             ReadResult::Ok => {}
         }
+        let now = unsafe { uv_now((*this).lp) };
+        conn.last_active = now;
         if conn.stop_reading {
             conn.inbuf.clear(); // nada mais será processado nesta conexão
         } else if !conn.inbuf.is_empty() {
             unsafe { process(this, idx) };
+        }
+        if let Some(c) = unsafe { conn_ptr(this, idx) } {
+            let c = unsafe { &mut *c };
+            if c.inbuf.is_empty() {
+                c.req_start = 0;
+            } else if c.req_start == 0 {
+                c.req_start = now; // request chegando aos pedaços: começa a contar
+            }
         }
         unsafe { finish(this, idx) };
     }
@@ -496,6 +578,10 @@ unsafe fn process(this: *mut Server, idx: u32) {
         };
 
         let mut body_len = 0usize;
+        let mut has_length = false;
+        let mut chunked = false;
+        let mut has_te = false;
+        let mut expect_continue = false;
         let mut close = req.version == Some(0);
         let mut bad = 0u32;
         for h in req.headers.iter() {
@@ -504,12 +590,26 @@ unsafe fn process(this: *mut Server, idx: u32) {
                     .ok()
                     .and_then(|s| s.trim().parse::<usize>().ok())
                 {
-                    Some(n) => body_len = n,
-                    None => bad = 400,
+                    Some(n) if !has_length || n == body_len => body_len = n,
+                    _ => bad = 400, // inválido ou dois Content-Length diferentes
                 }
+                has_length = true;
             } else if eq_ignore_case(h.name, "transfer-encoding") {
-                if !h.value.eq_ignore_ascii_case(b"identity") {
-                    bad = 501; // corpo chunked ainda não é suportado
+                has_te = true;
+                // A última codificação precisa ser chunked; outras (gzip...) não são suportadas.
+                let last = h
+                    .value
+                    .rsplit(|&c| c == b',')
+                    .next()
+                    .unwrap_or(b"")
+                    .trim_ascii();
+                if last.eq_ignore_ascii_case(b"chunked") {
+                    chunked = true;
+                    if h.value.contains(&b',') {
+                        bad = 501;
+                    }
+                } else {
+                    bad = 501;
                 }
             } else if eq_ignore_case(h.name, "connection") {
                 if has_token(h.value, "close") {
@@ -517,7 +617,21 @@ unsafe fn process(this: *mut Server, idx: u32) {
                 } else if has_token(h.value, "keep-alive") {
                     close = false;
                 }
+            } else if eq_ignore_case(h.name, "expect") {
+                if h.value.eq_ignore_ascii_case(b"100-continue") {
+                    expect_continue = true;
+                } else {
+                    bad = 417;
+                }
             }
+        }
+        // Content-Length junto com Transfer-Encoding é o clássico vetor de request
+        // smuggling: recusamos em vez de escolher um dos dois.
+        if has_te && has_length {
+            bad = 400;
+        }
+        if has_te && req.version == Some(0) {
+            bad = 400;
         }
         if bad == 0 && body_len > server.max_body {
             bad = 413;
@@ -526,9 +640,41 @@ unsafe fn process(this: *mut Server, idx: u32) {
             queue_error(conn, server, bad);
             break;
         }
-        if buf.len() < head_len + body_len {
-            break; // corpo ainda não chegou inteiro
+
+        let consumed;
+        if chunked {
+            match chunked::scan(&buf[head_len..], server.max_body) {
+                chunked::Scan::Complete { encoded, .. } => {
+                    let body = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            conn.inbuf.as_mut_ptr().add(offset + head_len),
+                            encoded,
+                        )
+                    };
+                    body_len = chunked::compact(body);
+                    consumed = head_len + encoded;
+                }
+                chunked::Scan::Incomplete => {
+                    send_continue(conn, expect_continue);
+                    break;
+                }
+                chunked::Scan::Invalid => {
+                    queue_error(conn, server, 400);
+                    break;
+                }
+                chunked::Scan::TooLarge => {
+                    queue_error(conn, server, 413);
+                    break;
+                }
+            }
+        } else {
+            if buf.len() < head_len + body_len {
+                send_continue(conn, expect_continue);
+                break; // corpo ainda não chegou inteiro
+            }
+            consumed = head_len + body_len;
         }
+        conn.continue_sent = false;
 
         let method = req.method.unwrap_or("GET");
         let path = req.path.unwrap_or("/");
@@ -539,6 +685,7 @@ unsafe fn process(this: *mut Server, idx: u32) {
             done: false,
             close,
             head_method: method == "HEAD",
+            streaming: false,
             bytes: Vec::new(),
             saved: None,
         });
@@ -598,7 +745,7 @@ unsafe fn process(this: *mut Server, idx: u32) {
         {
             p.saved = Some(conn.inbuf[offset..offset + head_len + body_len].into());
         }
-        offset += head_len + body_len;
+        offset += consumed;
     }
 
     if let Some(conn) = unsafe { conn_ptr(this, idx) } {
@@ -634,6 +781,16 @@ unsafe fn process(this: *mut Server, idx: u32) {
     }
 }
 
+/// `Expect: 100-continue`: avisa o cliente que pode mandar o corpo. Só quando não há
+/// respostas anteriores pendentes, para não furar a ordem do pipelining.
+fn send_continue(conn: &mut Conn, expect: bool) {
+    if expect && !conn.continue_sent && conn.pending.is_empty() {
+        conn.outbuf
+            .extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        conn.continue_sent = true;
+    }
+}
+
 /// Fila uma resposta de erro do próprio servidor e para de ler a conexão.
 fn queue_error(conn: &mut Conn, server: &mut Server, status: u32) {
     let mut bytes = Vec::with_capacity(128);
@@ -646,6 +803,7 @@ fn queue_error(conn: &mut Conn, server: &mut Server, status: u32) {
         done: true,
         close: true,
         head_method: false,
+        streaming: false,
         bytes,
         saved: None,
     });
@@ -674,8 +832,12 @@ unsafe fn respond_internal(this: *mut Server, idx: u32, seq: u32, status: u32) {
 
 /// Move para `outbuf` as respostas prontas da frente da fila.
 fn advance(conn: &mut Conn) {
-    while let Some(front) = conn.pending.front() {
+    while let Some(front) = conn.pending.front_mut() {
         if !front.done {
+            // Stream que acabou de chegar na frente: o que ele já produziu sai agora.
+            if front.streaming && !front.bytes.is_empty() {
+                conn.outbuf.append(&mut front.bytes);
+            }
             break;
         }
         let p = conn.pending.pop_front().unwrap();
@@ -700,6 +862,7 @@ unsafe fn flush(this: *mut Server, idx: u32) {
         let n = unsafe { libc::write(fd, rest.as_ptr() as *const c_void, rest.len()) };
         if n >= 0 {
             conn.out_pos += n as usize;
+            conn.last_active = unsafe { uv_now((*this).lp) };
         } else {
             let err = std::io::Error::last_os_error();
             match err.kind() {
@@ -722,6 +885,106 @@ unsafe fn flush(this: *mut Server, idx: u32) {
         return;
     }
     unsafe { update_poll(conn) };
+    if conn.want_drain {
+        conn.want_drain = false;
+        let key = unsafe { (*this).key(idx) };
+        // Último passo: o JS pode escrever de novo aqui dentro.
+        unsafe { emit(this, EVENT_DRAIN, key) };
+    }
+}
+
+/// Chama `onEvent(tipo, conn)` no JS. Se já estamos dentro de uma chamada do JS,
+/// chama direto; se viemos do event loop, abre os scopes necessários.
+unsafe fn emit(this: *mut Server, kind: u32, key: f64) {
+    let server = unsafe { &mut *this };
+    if server.events.is_null() {
+        return;
+    }
+    let env = server.env;
+    unsafe {
+        let mut hs = ptr::null_mut();
+        napi_open_handle_scope(env, &mut hs);
+        let mut cs = ptr::null_mut();
+        let outer = server.js_depth == 0 && !server.dispatching;
+        if outer {
+            let mut resource = ptr::null_mut();
+            napi_get_reference_value(env, server.resource, &mut resource);
+            napi_open_callback_scope(env, resource, server.async_ctx, &mut cs);
+        }
+        let mut f = ptr::null_mut();
+        napi_get_reference_value(env, server.events, &mut f);
+        let mut argv = [ptr::null_mut(); 2];
+        napi_create_uint32(env, kind, &mut argv[0]);
+        napi_create_double(env, key, &mut argv[1]);
+        let mut undefined = ptr::null_mut();
+        napi_get_undefined(env, &mut undefined);
+        let mut result = ptr::null_mut();
+        server.js_depth += 1;
+        let status = napi_call_function(env, undefined, f, 2, argv.as_ptr(), &mut result);
+        server.js_depth -= 1;
+        if status != NAPI_OK {
+            let mut pending = false;
+            napi_is_exception_pending(env, &mut pending);
+            if pending {
+                let mut err = ptr::null_mut();
+                napi_get_and_clear_last_exception(env, &mut err);
+                napi_fatal_exception(env, err);
+            }
+        }
+        if outer {
+            napi_close_callback_scope(env, cs);
+        }
+        napi_close_handle_scope(env, hs);
+    }
+}
+
+/// Timer de 500 ms: fecha conexões ociosas, requests lentos demais e escritas travadas.
+unsafe extern "C" fn on_timer(handle: *mut uv_handle_t) {
+    let this = unsafe { handle_data(handle) } as *mut Server;
+    let server = unsafe { &mut *this };
+    let now = unsafe { uv_now(server.lp) };
+    let mut expired: Vec<(u32, bool)> = Vec::new();
+    for (i, slot) in server.conns.iter().enumerate() {
+        let Some(c) = slot else { continue };
+        if c.dead {
+            continue;
+        }
+        let writing = c.out_pos < c.outbuf.len();
+        if c.req_start != 0
+            && server.request_ms > 0
+            && now.saturating_sub(c.req_start) > server.request_ms
+        {
+            expired.push((i as u32, c.pending.is_empty() && !writing)); // 408 se der para responder
+        } else if writing
+            && server.write_ms > 0
+            && now.saturating_sub(c.last_active) > server.write_ms
+        {
+            expired.push((i as u32, false));
+        } else if !writing
+            && c.pending.is_empty()
+            && c.inbuf.is_empty()
+            && server.keep_alive_ms > 0
+            && now.saturating_sub(c.last_active) > server.keep_alive_ms
+        {
+            expired.push((i as u32, false));
+        }
+    }
+    for (idx, respond) in expired {
+        if respond && let Some(c) = unsafe { conn_ptr(this, idx) } {
+            let c = unsafe { &mut *c };
+            c.stop_reading = false;
+            queue_error(c, server, 408);
+            unsafe { flush(this, idx) }; // fecha depois de enviar (close_after_flush)
+            if let Some(c) = unsafe { conn_ptr(this, idx) } {
+                let c = unsafe { &mut *c };
+                c.req_start = 0;
+                c.close_after_flush = true;
+                // Se o 408 não saiu inteiro, o timeout de escrita fecha depois.
+            }
+            continue;
+        }
+        unsafe { close_conn(this, idx) };
+    }
 }
 
 fn reason(status: u32) -> &'static str {
@@ -745,7 +1008,9 @@ fn reason(status: u32) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        408 => "Request Timeout",
         413 => "Content Too Large",
+        417 => "Expectation Failed",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
@@ -880,54 +1145,52 @@ pub unsafe fn end(
     }
     let close = conn.pending[pos].close;
     let head_method = conn.pending[pos].head_method;
-
-    let mut slot_bytes = Vec::new();
+    let streaming = conn.pending[pos].streaming;
     let out: &mut Vec<u8> = if pos == 0 {
         &mut conn.outbuf
     } else {
-        &mut slot_bytes
+        &mut conn.pending[pos].bytes
     };
 
-    let date = if server.dispatching {
-        server.date.peek()
-    } else {
-        server.date.get()
-    };
-    write_head(out, status, date, close);
-    // headers: índice de um bloco registrado (caminho rápido) ou string formatada.
-    let mut kind = 0;
-    unsafe { napi_typeof(env, headers, &mut kind) };
-    if kind == NAPI_NUMBER {
-        let mut id = u32::MAX;
-        unsafe { napi_get_value_uint32(env, headers, &mut id) };
-        if let Some(block) = server.presets.get(id as usize) {
-            out.extend_from_slice(block);
+    if streaming {
+        // Fim de um stream: último pedaço (se houver) e o chunk de tamanho zero.
+        if !head_method {
+            let body = unsafe { read_body(env, &mut server.scratch, body) };
+            unsafe { append_chunk(out, &server.scratch, body) };
+            out.extend_from_slice(b"0\r\n\r\n");
         }
-    } else if kind == NAPI_STRING {
-        let n = unsafe { string_to_scratch(env, &mut server.scratch, headers) };
-        out.extend_from_slice(&server.scratch[..n]);
-    }
-    let no_body = status < 200 || status == 204 || status == 304;
-    let body = if no_body {
-        Body::Empty
     } else {
-        unsafe { read_body(env, &mut server.scratch, body) }
-    };
-    let body_len = match body {
-        Body::Empty => 0,
-        Body::Scratch(n) | Body::Bytes(_, n) => n,
-    };
-    if !no_body {
-        out.extend_from_slice(b"content-length: ");
-        write_usize(out, body_len);
+        let date = if server.dispatching {
+            server.date.peek()
+        } else {
+            server.date.get()
+        };
+        write_head(out, status, date, close);
+        unsafe { append_headers(server, out, headers) };
+        let no_body = status < 200 || status == 204 || status == 304;
+        let body = if no_body {
+            Body::Empty
+        } else {
+            unsafe { read_body(env, &mut server.scratch, body) }
+        };
+        let body_len = match body {
+            Body::Empty => 0,
+            Body::Scratch(n) | Body::Bytes(_, n) => n,
+        };
+        if !no_body {
+            out.extend_from_slice(b"content-length: ");
+            write_usize(out, body_len);
+            out.extend_from_slice(b"\r\n");
+        }
         out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"\r\n");
-    if !head_method {
-        match body {
-            Body::Empty => {}
-            Body::Scratch(n) => out.extend_from_slice(&server.scratch[..n]),
-            Body::Bytes(p, n) => out.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) }),
+        if !head_method {
+            match body {
+                Body::Empty => {}
+                Body::Scratch(n) => out.extend_from_slice(&server.scratch[..n]),
+                Body::Bytes(p, n) => {
+                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) })
+                }
+            }
         }
     }
 
@@ -940,17 +1203,156 @@ pub unsafe fn end(
         advance(conn);
     } else {
         let p = &mut conn.pending[pos];
-        p.bytes = slot_bytes;
         p.done = true;
         p.saved = None;
     }
     let idx = conn.idx;
+    unsafe { after_write(this, idx) };
+    true
+}
+
+/// Depois de mexer na saída de uma conexão: envia agora, ou no fim do dispatch.
+unsafe fn after_write(this: *mut Server, idx: u32) {
+    let server = unsafe { &mut *this };
     if server.dispatching {
         server.touched.push(idx);
     } else {
         unsafe { finish(this, idx) };
     }
+}
+
+/// headers: índice de um bloco registrado (caminho rápido) ou string formatada.
+unsafe fn append_headers(server: &mut Server, out: &mut Vec<u8>, headers: napi_value) {
+    let env = server.env;
+    let mut kind = 0;
+    unsafe { napi_typeof(env, headers, &mut kind) };
+    if kind == NAPI_NUMBER {
+        let mut id = u32::MAX;
+        unsafe { napi_get_value_uint32(env, headers, &mut id) };
+        if let Some(block) = server.presets.get(id as usize) {
+            out.extend_from_slice(block);
+        }
+    } else if kind == NAPI_STRING {
+        let n = unsafe { string_to_scratch(env, &mut server.scratch, headers) };
+        out.extend_from_slice(&server.scratch[..n]);
+    }
+}
+
+/// Um pedaço no formato chunked: `<tamanho hex>\r\n<dados>\r\n`.
+unsafe fn append_chunk(out: &mut Vec<u8>, scratch: &[u8], body: Body) {
+    let data: &[u8] = match body {
+        Body::Empty => return,
+        Body::Scratch(n) => &scratch[..n],
+        Body::Bytes(p, n) => unsafe { std::slice::from_raw_parts(p, n) },
+    };
+    if data.is_empty() {
+        return;
+    }
+    let mut hex = [0u8; 16];
+    let mut i = hex.len();
+    let mut n = data.len();
+    while n > 0 {
+        i -= 1;
+        hex[i] = b"0123456789abcdef"[n & 15];
+        n >>= 4;
+    }
+    out.extend_from_slice(&hex[i..]);
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Fecha a conexão na hora (ex.: erro no meio de um stream, quando o status já saiu).
+pub unsafe fn abort(this: *mut Server, key: f64) -> bool {
+    match unsafe { Server::conn_by_key(this, key) } {
+        Some(conn) => {
+            let idx = unsafe { (*conn).idx };
+            unsafe { close_conn(this, idx) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// `writeHead(conn, seq, status, headers)`: começa uma resposta em streaming (chunked).
+pub unsafe fn write_head_stream(
+    this: *mut Server,
+    key: f64,
+    seq: u32,
+    status: u32,
+    headers: napi_value,
+) -> bool {
+    let server = unsafe { &mut *this };
+    let Some(conn) = (unsafe { Server::conn_by_key(this, key) }) else {
+        return false;
+    };
+    let conn = unsafe { &mut *conn };
+    let Some(pos) = conn.pending.iter().position(|p| p.seq == seq) else {
+        return false;
+    };
+    if conn.pending[pos].done || conn.pending[pos].streaming {
+        return false;
+    }
+    let close = conn.pending[pos].close;
+    let out: &mut Vec<u8> = if pos == 0 {
+        &mut conn.outbuf
+    } else {
+        &mut conn.pending[pos].bytes
+    };
+    let date = if server.dispatching {
+        server.date.peek()
+    } else {
+        server.date.get()
+    };
+    write_head(out, status, date, close);
+    unsafe { append_headers(server, out, headers) };
+    out.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
+    let p = &mut conn.pending[pos];
+    p.streaming = true;
+    let idx = conn.idx;
+    unsafe { after_write(this, idx) };
     true
+}
+
+/// `write(conn, seq, chunk)`: 1 = pode continuar, 0 = espere o drain, -1 = acabou (conexão fechada).
+pub unsafe fn write_chunk(this: *mut Server, key: f64, seq: u32, chunk: napi_value) -> i32 {
+    let server = unsafe { &mut *this };
+    let env = server.env;
+    let Some(conn) = (unsafe { Server::conn_by_key(this, key) }) else {
+        return -1;
+    };
+    let conn = unsafe { &mut *conn };
+    let Some(pos) = conn.pending.iter().position(|p| p.seq == seq) else {
+        return -1;
+    };
+    if conn.pending[pos].done || !conn.pending[pos].streaming {
+        return -1;
+    }
+    if !conn.pending[pos].head_method {
+        let body = unsafe { read_body(env, &mut server.scratch, chunk) };
+        let out: &mut Vec<u8> = if pos == 0 {
+            &mut conn.outbuf
+        } else {
+            &mut conn.pending[pos].bytes
+        };
+        unsafe { append_chunk(out, &server.scratch, body) };
+    }
+    let idx = conn.idx;
+    unsafe { after_write(this, idx) };
+    let Some(conn) = (unsafe { conn_ptr(this, idx) }) else {
+        return -1;
+    };
+    let conn = unsafe { &mut *conn };
+    let queued = match conn.pending.iter().position(|p| p.seq == seq) {
+        Some(0) | None => conn.outbuf.len() - conn.out_pos,
+        Some(i) => conn.pending[i].bytes.len() + conn.outbuf.len() - conn.out_pos,
+    };
+    if queued > HIGH_WATER {
+        conn.want_drain = true;
+        0
+    } else {
+        1
+    }
 }
 
 /// Bytes do request (cabeçalho + corpo) para leitura de headers e body.

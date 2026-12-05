@@ -20,7 +20,7 @@ import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { chromium, type Browser, type Page } from 'playwright';
 
-const ALL_APPS = ['vanilla', 'solid', 'svelte'] as const;
+const ALL_APPS = ['vanilla', 'boson', 'solid', 'svelte'] as const;
 
 const { values } = parseArgs({
   options: {

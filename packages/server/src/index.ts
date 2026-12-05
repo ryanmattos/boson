@@ -13,7 +13,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { loadNative, nativeLoadError, type NativeServer } from '@boson/native';
-import { HttpError, Reply, parseQuery, validationError, type Body } from './http.ts';
+import { once } from 'node:events';
+import { HttpError, Reply, isAsyncIterable, parseQuery, validationError, type Body, type Chunk } from './http.ts';
 import { Router, paramNames, paramsFactory, type ParamsFactory } from './router.ts';
 import {
   compileSerializer,
@@ -24,6 +25,7 @@ import {
 } from './schema.ts';
 
 export { HttpError, Reply, reply, parseQuery } from './http.ts';
+export type { Body, Chunk } from './http.ts';
 export { Router, paramsFactory } from './router.ts';
 export { t, compileSerializer, compileValidator } from './schema.ts';
 export type { Infer, Issue, Schema, ObjectSchema, Serializer, Validator } from './schema.ts';
@@ -96,6 +98,12 @@ export interface BosonOptions {
   readonly transport?: Transport;
   /** Tamanho máximo do corpo do request (padrão 1 MiB). */
   readonly maxBodySize?: number;
+  /** Fecha conexões keep-alive ociosas depois disso (ms, padrão 5000, 0 desliga). */
+  readonly keepAliveTimeout?: number;
+  /** Tempo máximo para um request chegar inteiro, cabeçalho e corpo (ms, padrão 30000). Protege contra slowloris. */
+  readonly requestTimeout?: number;
+  /** Fecha a conexão se a escrita ficar parada esse tempo, cliente que não lê (ms, padrão 60000). */
+  readonly writeTimeout?: number;
 }
 
 export interface RunningServer {
@@ -360,11 +368,13 @@ const BINARY = 'content-type: application/octet-stream\r\n';
 
 interface Out {
   status: number;
-  /** 0 = texto, 1 = json, 2 = binário, 3 = sem corpo */
-  kind: 0 | 1 | 2 | 3;
-  body: string | Uint8Array | undefined;
+  /** 0 = texto, 1 = json, 2 = binário, 3 = sem corpo, 4 = stream */
+  kind: 0 | 1 | 2 | 3 | 4;
+  body: string | Uint8Array | AsyncIterable<Chunk> | undefined;
   extra: Readonly<Record<string, string>> | undefined;
 }
+
+const CONTENT_TYPES = ['text/plain; charset=utf-8', 'application/json; charset=utf-8', 'application/octet-stream', '', 'application/octet-stream'] as const;
 
 function toOut(result: HandlerResult, serialize: (v: unknown) => string): Out {
   let status = 200;
@@ -378,6 +388,7 @@ function toOut(result: HandlerResult, serialize: (v: unknown) => string): Out {
   if (typeof body === 'string') return { status, kind: 0, body, extra };
   if (body === undefined) return { status: result instanceof Reply ? status : 204, kind: 3, body: undefined, extra };
   if (body instanceof Uint8Array) return { status, kind: 2, body, extra };
+  if (isAsyncIterable(body)) return { status, kind: 4, body, extra };
   return { status, kind: 1, body: serialize(body), extra };
 }
 
@@ -397,7 +408,7 @@ function headerBlock(kind: Out['kind'], extra: Readonly<Record<string, string>>)
     if (k.toLowerCase() === 'content-type') hasType = true;
     s += `${k}: ${v}\r\n`;
   }
-  if (!hasType) s += kind === 0 ? TEXT : kind === 1 ? JSON_CT : kind === 2 ? BINARY : '';
+  if (!hasType) s += kind === 0 ? TEXT : kind === 1 ? JSON_CT : kind === 2 || kind === 4 ? BINARY : '';
   return s;
 }
 
@@ -482,16 +493,72 @@ export function boson(options: BosonOptions = {}): App {
       if (typeof v === 'string') server.end(conn, seq, 200, H_TEXT, v);
       else if (v === undefined) server.end(conn, seq, 204);
       else if (v instanceof Uint8Array) server.end(conn, seq, 200, H_BINARY, v);
-      else if (v instanceof Reply) write(conn, seq, toOut(v, route.serialize));
+      else if (v instanceof Reply || isAsyncIterable(v)) write(conn, seq, toOut(v, route.serialize));
       else server.end(conn, seq, 200, H_JSON, route.serialize(v));
     };
     const write = (conn: number, seq: number, o: Out): void => {
       const headers =
-        o.extra !== undefined ? headerBlock(o.kind, o.extra) : o.kind === 0 ? H_TEXT : o.kind === 1 ? H_JSON : o.kind === 2 ? H_BINARY : undefined;
-      server.end(conn, seq, o.status, headers, o.body);
+        o.extra !== undefined
+          ? headerBlock(o.kind, o.extra)
+          : o.kind === 0
+            ? H_TEXT
+            : o.kind === 1
+              ? H_JSON
+              : o.kind === 2 || o.kind === 4
+                ? H_BINARY
+                : undefined;
+      if (o.kind === 4) void pipe(conn, seq, o.status, headers, o.body as AsyncIterable<Chunk>);
+      else server.end(conn, seq, o.status, headers, o.body as string | Uint8Array | undefined);
+    };
+
+    // Streaming com backpressure: quando o Rust responde 0 ("espere"), aguardamos o
+    // evento drain da conexão; se ela fechar, paramos o iterador (it.return()).
+    const waiting = new Map<number, ((ok: boolean) => void)[]>();
+    server.setEventHandler((type, conn) => {
+      const list = waiting.get(conn);
+      if (list === undefined) return;
+      waiting.delete(conn);
+      for (const resolve of list) resolve(type === 1);
+    });
+    const drain = (conn: number): Promise<boolean> =>
+      new Promise((resolve) => {
+        const list = waiting.get(conn);
+        if (list === undefined) waiting.set(conn, [resolve]);
+        else list.push(resolve);
+      });
+    const pipe = async (
+      conn: number,
+      seq: number,
+      status: number,
+      headers: number | string | undefined,
+      body: AsyncIterable<Chunk>,
+    ): Promise<void> => {
+      if (!server.writeHead(conn, seq, status, headers)) return;
+      const it = body[Symbol.asyncIterator]();
+      let finished = false;
+      try {
+        for (;;) {
+          const r = await it.next();
+          if (r.done === true) {
+            finished = true;
+            break;
+          }
+          const w = server.write(conn, seq, toChunk(r.value));
+          if (w === -1) break; // cliente foi embora
+          if (w === 0 && !(await drain(conn))) break;
+        }
+        if (finished) server.end(conn, seq, 0);
+      } catch (err) {
+        // O status já saiu: a única forma honesta de sinalizar o erro é cortar a conexão.
+        console.error('[boson] erro no meio do stream:', err);
+        server.abort(conn);
+      } finally {
+        if (!finished) await it.return?.();
+      }
     };
 
     server.setMaxBody(maxBody);
+    server.setTimeouts(options.keepAliveTimeout ?? 5_000, options.requestTimeout ?? 30_000, options.writeTimeout ?? 60_000);
     const bound = server.listen(port, host);
     return {
       port: bound,
@@ -505,10 +572,33 @@ export function boson(options: BosonOptions = {}): App {
 
   const listenNode = (port: number, host: string): Promise<RunningServer> => {
     const write = (res: ServerResponse, o: Out): void => {
-      const headers: Record<string, string> = {};
-      if (o.kind !== 3) headers['content-type'] = o.kind === 0 ? 'text/plain; charset=utf-8' : o.kind === 1 ? 'application/json; charset=utf-8' : 'application/octet-stream';
-      if (o.extra !== undefined) for (const [k, v] of Object.entries(o.extra)) headers[k.toLowerCase()] = v;
-      res.writeHead(o.status, headers).end(o.body);
+      res.writeHead(o.status, plainHeaders(o));
+      if (o.kind === 4) void pipeNode(res, o.body as AsyncIterable<Chunk>);
+      else res.end(o.body);
+    };
+    const pipeNode = async (res: ServerResponse, body: AsyncIterable<Chunk>): Promise<void> => {
+      const it = body[Symbol.asyncIterator]();
+      let finished = false;
+      try {
+        for (;;) {
+          const r = await it.next();
+          if (r.done === true) {
+            finished = true;
+            break;
+          }
+          if (res.destroyed) break;
+          if (!res.write(toChunk(r.value))) {
+            await Promise.race([once(res, 'drain'), once(res, 'close')]);
+            if (res.destroyed) break;
+          }
+        }
+        if (finished) res.end();
+      } catch (err) {
+        console.error('[boson] erro no meio do stream:', err);
+        res.destroy();
+      } finally {
+        if (!finished) await it.return?.();
+      }
     };
     const handle = (req: IncomingMessage, res: ServerResponse): void => {
       const url = req.url ?? '/';
@@ -533,7 +623,15 @@ export function boson(options: BosonOptions = {}): App {
     };
 
     return new Promise((resolve, reject) => {
-      const server = createServer({ maxHeaderSize: 16 * 1024 }, handle);
+      const server = createServer(
+        {
+          maxHeaderSize: 16 * 1024,
+          keepAliveTimeout: options.keepAliveTimeout ?? 5_000,
+          requestTimeout: options.requestTimeout ?? 30_000,
+          headersTimeout: options.requestTimeout ?? 30_000,
+        },
+        handle,
+      );
       server.once('error', reject);
       server.listen(port, host, () =>
         resolve({
@@ -579,11 +677,13 @@ export function boson(options: BosonOptions = {}): App {
         o = errorOut(err);
       }
     }
-    const headers: Record<string, string> = {};
-    if (o.kind !== 3) headers['content-type'] = o.kind === 0 ? 'text/plain; charset=utf-8' : o.kind === 1 ? 'application/json; charset=utf-8' : 'application/octet-stream';
-    if (o.extra !== undefined) for (const [k, v] of Object.entries(o.extra)) headers[k.toLowerCase()] = v;
-    const body = o.body === undefined ? '' : typeof o.body === 'string' ? o.body : DECODER.decode(o.body);
-    return { status: o.status, headers, body };
+    let body = '';
+    if (o.kind === 4) {
+      for await (const c of o.body as AsyncIterable<Chunk>) body += typeof c === 'string' ? c : DECODER.decode(c);
+    } else if (o.body !== undefined) {
+      body = typeof o.body === 'string' ? o.body : DECODER.decode(o.body as Uint8Array);
+    }
+    return { status: o.status, headers: plainHeaders(o), body };
   };
 
   const method =
@@ -610,3 +710,15 @@ export function boson(options: BosonOptions = {}): App {
 }
 
 const NOT_FOUND = '{"error":"Not Found"}';
+
+function plainHeaders(o: Out): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (o.kind !== 3) headers['content-type'] = CONTENT_TYPES[o.kind];
+  if (o.extra !== undefined) for (const [k, v] of Object.entries(o.extra)) headers[k.toLowerCase()] = v;
+  return headers;
+}
+
+function toChunk(v: unknown): Chunk {
+  if (typeof v === 'string' || v instanceof Uint8Array) return v;
+  throw new TypeError(`stream só aceita string ou Uint8Array, recebeu ${typeof v}`);
+}
