@@ -22,6 +22,11 @@ impl DateCache {
         c
     }
 
+    /// Último valor calculado, sem consultar o relógio.
+    pub fn peek(&self) -> &[u8; 29] {
+        &self.buf
+    }
+
     /// Ex.: `Fri, 04 Dec 2026 22:31:07 GMT`
     pub fn get(&mut self) -> &[u8; 29] {
         let now = SystemTime::now()

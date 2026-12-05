@@ -171,32 +171,46 @@ export function boson(options: BosonOptions = {}): App {
 
   const listenNative = (port: number, host: string): RunningServer => {
     const binding = loadNative()!;
-    const server: NativeServer = binding.createServer((method, url, conn, seq) => {
-      const send = (out: HandlerResult): void => {
-        if (typeof out === 'string') server.end(conn, seq, 200, TEXT, out);
-        else if (out === undefined) server.end(conn, seq, 204);
-        else if (out instanceof Uint8Array) server.end(conn, seq, 200, BINARY, out);
-        else server.end(conn, seq, 200, JSON_CT, JSON.stringify(out));
-      };
-      const fail = (err: unknown): void => {
-        logError(err);
-        server.end(conn, seq, 500, TEXT, 'Internal Server Error');
-      };
-
+    // Caminho quente sem closures por request: send/fail recebem (conn, seq) e só o
+    // caminho async cria funções. Os headers fixos viram ids registrados no Rust.
+    const onRequest = (method: string, url: string, conn: number, seq: number): void => {
       const q = url.indexOf('?');
       const handler = find(method, q === -1 ? url : url.slice(0, q));
       if (handler === undefined) {
-        server.end(conn, seq, 404, TEXT, 'Not Found');
+        server.end(conn, seq, 404, H_TEXT, 'Not Found');
         return;
       }
+      let out: HandlerResult | Promise<HandlerResult>;
       try {
-        const out = handler(new NativeContext(server, method, url, conn, seq));
-        if (isPromise(out)) out.then(send, fail);
-        else send(out);
+        out = handler(new NativeContext(server, method, url, conn, seq));
       } catch (err) {
-        fail(err);
+        fail(conn, seq, err);
+        return;
       }
-    });
+      if (isPromise(out)) {
+        out.then(
+          (v) => send(conn, seq, v),
+          (err: unknown) => fail(conn, seq, err),
+        );
+      } else {
+        send(conn, seq, out);
+      }
+    };
+    const server: NativeServer = binding.createServer(onRequest);
+    const H_TEXT = server.registerHeaders(TEXT);
+    const H_JSON = server.registerHeaders(JSON_CT);
+    const H_BINARY = server.registerHeaders(BINARY);
+
+    const send = (conn: number, seq: number, out: HandlerResult): void => {
+      if (typeof out === 'string') server.end(conn, seq, 200, H_TEXT, out);
+      else if (out === undefined) server.end(conn, seq, 204);
+      else if (out instanceof Uint8Array) server.end(conn, seq, 200, H_BINARY, out);
+      else server.end(conn, seq, 200, H_JSON, JSON.stringify(out));
+    };
+    const fail = (conn: number, seq: number, err: unknown): void => {
+      logError(err);
+      server.end(conn, seq, 500, H_TEXT, 'Internal Server Error');
+    };
     server.setMaxBody(maxBody);
     const bound = server.listen(port, host);
     return {

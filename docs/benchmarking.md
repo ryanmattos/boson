@@ -24,6 +24,8 @@ pnpm bench:server --targets boson,fastify --scenarios json --duration 20 --warmu
   --connections 100 --pipelining 1 --workers 2 --runs 3
 ```
 
+- **µs CPU/req** é o tempo de CPU do processo do servidor dividido pelo número de requests. É a métrica mais confiável para comparar dois servidores rápidos: ela continua válida mesmo quando o gerador de carga está saturado e o req/s empata.
+- **MB/s** depende do tamanho da resposta: o uWS manda um header extra (`uWebSockets: 20`), por isso transfere mais bytes no mesmo req/s. MB/s menor com o mesmo req/s significa respostas menores, não servidor mais lento.
 - `--runs N` repete cada medição e fica com a mediana. Use 3 ou mais antes de tirar conclusões.
 - `--workers N` usa worker threads no autocannon. O padrão depende do número de CPUs.
 - A coluna **CPU gerador %** mostra o quanto o próprio autocannon usou. Se ela chegar perto de 100% por thread, o gargalo é o gerador e não o servidor. Com uWebSockets.js isso acontece fácil; para medir o teto de verdade, use um gerador nativo (`oha`, `wrk`) idealmente em outra máquina.
@@ -86,6 +88,17 @@ Com `--pipelining 10`:
 | boson (nativo) | 339,123 | 320,896 | 86 |
 | uws | 320,128 | 302,605 | 73 |
 | fastify | 109,997 | 109,037 | 113 |
+
+Depois das otimizações do caminho quente (headers pré-registrados, strings de método reaproveitadas, uma chamada N-API por string, sem closures por request), medindo µs de CPU por request no mesmo container:
+
+| cenário | boson antes | boson depois | uws |
+|---|---:|---:|---:|
+| plaintext, pipelining 10 | 2.77 | 2.39 | 2.54 |
+| json, pipelining 10 | 2.46 | 2.38 | 2.58 |
+| plaintext, sem pipelining | | 4.87 | 5.01 |
+| json, sem pipelining | | 5.15 | 4.97 |
+
+Sem pipelining, os dois fazem exatamente as mesmas syscalls por request (um `read`, um `write`, e o `epoll_wait` dividido entre ~50 requests, conferido com `strace -c`), então o custo fica dominado pelo kernel e eles empatam. Com pipelining, onde o custo do JS e da N-API aparece mais, o Boson gasta de 6% a 8% menos CPU por request.
 
 O gerador de carga ficou saturado (cerca de 200% de CPU em 2 workers) nos dois alvos nativos, então a diferença entre Boson e uWS aqui está dentro do ruído: o que dá pra afirmar é que os dois estão no mesmo patamar, cerca de 2,5x a 3x acima do Fastify. Para separar os dois é preciso um gerador nativo (`oha`, `wrk`) em outra máquina.
 

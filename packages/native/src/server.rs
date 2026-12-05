@@ -35,6 +35,12 @@ pub struct Server {
     /// Conexões que receberam resposta durante um dispatch (handlers async de outras conexões).
     touched: Vec<u32>,
     date: DateCache,
+    /// Blocos de headers fixos registrados pelo JS (`registerHeaders`), usados por índice.
+    presets: Vec<Box<[u8]>>,
+    /// Strings JS dos métodos mais comuns, criadas uma vez (evita alocar uma string por request).
+    methods: [napi_ref; 7],
+    /// Buffer de rascunho para converter strings JS em UTF-8 com uma única chamada N-API.
+    scratch: Vec<u8>,
     pub max_body: usize,
     current: Option<Current>,
     dispatching: bool,
@@ -108,6 +114,9 @@ impl Server {
                 to_close: Vec::new(),
                 touched: Vec::new(),
                 date: DateCache::new(),
+                presets: Vec::new(),
+                methods: [ptr::null_mut(); 7],
+                scratch: Vec::with_capacity(16 * 1024),
                 max_body: 1024 * 1024,
                 current: None,
                 dispatching: false,
@@ -175,6 +184,31 @@ impl Server {
             napi_delete_reference(server.env, server.handler);
             napi_delete_reference(server.env, server.resource);
         }
+    }
+
+    pub fn register_headers(&mut self, block: &[u8]) -> u32 {
+        self.presets.push(block.into());
+        (self.presets.len() - 1) as u32
+    }
+
+    /// String JS do método: reaproveita as dos métodos comuns.
+    unsafe fn method_value(&mut self, method: &str) -> napi_value {
+        const COMMON: [&str; 7] = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"];
+        let env = self.env;
+        let mut v = ptr::null_mut();
+        if let Some(i) = COMMON.iter().position(|m| *m == method) {
+            unsafe {
+                if self.methods[i].is_null() {
+                    napi_create_string_latin1(env, method.as_ptr().cast(), method.len(), &mut v);
+                    napi_create_reference(env, v, 1, &mut self.methods[i]);
+                } else {
+                    napi_get_reference_value(env, self.methods[i], &mut v);
+                }
+            }
+        } else {
+            unsafe { napi_create_string_latin1(env, method.as_ptr().cast(), method.len(), &mut v) };
+        }
+        v
     }
 
     fn key(&self, idx: u32) -> f64 {
@@ -418,6 +452,7 @@ unsafe fn process(this: *mut Server, idx: u32) {
     let mut offset = 0usize;
     let mut scopes: Option<(napi_handle_scope, napi_callback_scope, napi_value)> = None;
     server.dispatching = true;
+    server.date.get(); // atualiza uma vez por rodada; as respostas usam `peek`
 
     loop {
         let Some(conn) = (unsafe { conn_ptr(this, idx) }) else {
@@ -525,7 +560,7 @@ unsafe fn process(this: *mut Server, idx: u32) {
             }
             let handler = scopes.unwrap().2;
             let mut argv = [ptr::null_mut(); 4];
-            napi_create_string_latin1(env, method.as_ptr().cast(), method.len(), &mut argv[0]);
+            argv[0] = server.method_value(method);
             napi_create_string_latin1(env, path.as_ptr().cast(), path.len(), &mut argv[1]);
             napi_create_double(env, server.key(idx), &mut argv[2]);
             napi_create_uint32(env, seq, &mut argv[3]);
@@ -756,37 +791,46 @@ fn write_usize(out: &mut Vec<u8>, mut n: usize) {
     out.extend_from_slice(&tmp[i..]);
 }
 
-/// Copia uma string JS como UTF-8 direto para o fim de `out`, sem String intermediária.
-unsafe fn append_js_string(env: napi_env, out: &mut Vec<u8>, value: napi_value, len: usize) {
-    out.reserve(len + 1);
-    let mut written = 0usize;
-    unsafe {
-        napi_get_value_string_utf8(
-            env,
-            value,
-            out.as_mut_ptr().add(out.len()).cast(),
-            len + 1,
-            &mut written,
-        );
-        out.set_len(out.len() + written);
-    }
-}
-
 enum Body {
     Empty,
-    Str(napi_value, usize),
+    /// String já convertida para UTF-8 em `Server::scratch`.
+    Scratch(usize),
     Bytes(*const u8, usize),
 }
 
-unsafe fn read_body(env: napi_env, value: napi_value) -> Body {
+/// Converte uma string JS para UTF-8 em `scratch` com uma chamada N-API só
+/// (em vez de uma para medir e outra para copiar). Se não couber, mede e repete.
+unsafe fn string_to_scratch(env: napi_env, scratch: &mut Vec<u8>, value: napi_value) -> usize {
+    scratch.clear();
+    let cap = scratch.capacity();
+    let mut written = 0usize;
+    unsafe {
+        napi_get_value_string_utf8(env, value, scratch.as_mut_ptr().cast(), cap, &mut written);
+    }
+    // napi escreve no máximo cap - 1 bytes + NUL: se encheu, pode ter truncado.
+    if written + 1 >= cap {
+        let mut len = 0usize;
+        unsafe { napi_get_value_string_utf8(env, value, ptr::null_mut(), 0, &mut len) };
+        scratch.reserve(len + 1);
+        unsafe {
+            napi_get_value_string_utf8(
+                env,
+                value,
+                scratch.as_mut_ptr().cast(),
+                len + 1,
+                &mut written,
+            );
+        }
+    }
+    unsafe { scratch.set_len(written) };
+    written
+}
+
+unsafe fn read_body(env: napi_env, scratch: &mut Vec<u8>, value: napi_value) -> Body {
     let mut kind = 0;
     unsafe { napi_typeof(env, value, &mut kind) };
     match kind {
-        NAPI_STRING => {
-            let mut len = 0usize;
-            unsafe { napi_get_value_string_utf8(env, value, ptr::null_mut(), 0, &mut len) };
-            Body::Str(value, len)
-        }
+        NAPI_STRING => Body::Scratch(unsafe { string_to_scratch(env, scratch, value) }),
         NAPI_OBJECT => {
             let mut is_ta = false;
             unsafe { napi_is_typedarray(env, value, &mut is_ta) };
@@ -844,25 +888,34 @@ pub unsafe fn end(
         &mut slot_bytes
     };
 
-    write_head(out, status, server.date.get(), close);
+    let date = if server.dispatching {
+        server.date.peek()
+    } else {
+        server.date.get()
+    };
+    write_head(out, status, date, close);
+    // headers: índice de um bloco registrado (caminho rápido) ou string formatada.
     let mut kind = 0;
     unsafe { napi_typeof(env, headers, &mut kind) };
-    if kind == NAPI_STRING {
-        let mut len = 0usize;
-        unsafe {
-            napi_get_value_string_utf8(env, headers, ptr::null_mut(), 0, &mut len);
-            append_js_string(env, out, headers, len);
+    if kind == NAPI_NUMBER {
+        let mut id = u32::MAX;
+        unsafe { napi_get_value_uint32(env, headers, &mut id) };
+        if let Some(block) = server.presets.get(id as usize) {
+            out.extend_from_slice(block);
         }
+    } else if kind == NAPI_STRING {
+        let n = unsafe { string_to_scratch(env, &mut server.scratch, headers) };
+        out.extend_from_slice(&server.scratch[..n]);
     }
     let no_body = status < 200 || status == 204 || status == 304;
     let body = if no_body {
         Body::Empty
     } else {
-        unsafe { read_body(env, body) }
+        unsafe { read_body(env, &mut server.scratch, body) }
     };
     let body_len = match body {
         Body::Empty => 0,
-        Body::Str(_, n) | Body::Bytes(_, n) => n,
+        Body::Scratch(n) | Body::Bytes(_, n) => n,
     };
     if !no_body {
         out.extend_from_slice(b"content-length: ");
@@ -873,7 +926,7 @@ pub unsafe fn end(
     if !head_method {
         match body {
             Body::Empty => {}
-            Body::Str(v, n) => unsafe { append_js_string(env, out, v, n) },
+            Body::Scratch(n) => out.extend_from_slice(&server.scratch[..n]),
             Body::Bytes(p, n) => out.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) }),
         }
     }

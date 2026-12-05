@@ -191,6 +191,23 @@ unsafe extern "C" fn js_body(env: napi_env, info: napi_callback_info) -> napi_va
     }
 }
 
+unsafe extern "C" fn js_register_headers(env: napi_env, info: napi_callback_info) -> napi_value {
+    unsafe {
+        let ([block], server) = args::<1>(env, info);
+        let mut len = 0usize;
+        if napi_get_value_string_utf8(env, block, ptr::null_mut(), 0, &mut len) != NAPI_OK {
+            return throw(env, "registerHeaders espera uma string");
+        }
+        let mut buf = vec![0u8; len + 1];
+        napi_get_value_string_utf8(env, block, buf.as_mut_ptr().cast(), len + 1, &mut len);
+        buf.truncate(len);
+        let id = (*server).register_headers(&buf);
+        let mut v = ptr::null_mut();
+        napi_create_uint32(env, id, &mut v);
+        v
+    }
+}
+
 unsafe extern "C" fn js_set_max_body(env: napi_env, info: napi_callback_info) -> napi_value {
     unsafe {
         let ([n], server) = args::<1>(env, info);
@@ -232,6 +249,13 @@ unsafe extern "C" fn js_create_server(env: napi_env, info: napi_callback_info) -
         method(env, obj, cstr!("headers"), Some(js_headers), server);
         method(env, obj, cstr!("body"), Some(js_body), server);
         method(env, obj, cstr!("setMaxBody"), Some(js_set_max_body), server);
+        method(
+            env,
+            obj,
+            cstr!("registerHeaders"),
+            Some(js_register_headers),
+            server,
+        );
         obj
     }
 }

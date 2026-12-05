@@ -5,8 +5,9 @@
  * - o handler é chamado como `handler(method, url, conn, seq)`, de forma síncrona,
  *   direto do event loop do Node;
  * - a resposta é enviada com `end(conn, seq, status, headers, body)`, na hora ou depois;
- * - `headers` é uma string já formatada (`"content-type: text/plain\r\n"`), para
- *   que headers fixos sejam montados uma vez só, fora do caminho quente;
+ * - `headers` é o id de um bloco registrado com `registerHeaders` (caminho rápido:
+ *   nenhuma conversão de string por request) ou uma string já formatada
+ *   (`"content-type: text/plain\r\n"`);
  * - `header`, `headers` e `body` funcionam até a resposta ser enviada.
  */
 import { createRequire } from 'node:module';
@@ -19,7 +20,9 @@ export interface NativeServer {
   /** Para de aceitar conexões e fecha as abertas. */
   close(): void;
   /** Envia a resposta. Devolve false se a conexão já fechou ou o request já foi respondido. */
-  end(conn: number, seq: number, status: number, headers?: string, body?: string | Uint8Array): boolean;
+  end(conn: number, seq: number, status: number, headers?: number | string, body?: string | Uint8Array): boolean;
+  /** Registra um bloco fixo de headers (`"nome: valor\r\n..."`) e devolve o id para usar em `end`. */
+  registerHeaders(block: string): number;
   /** Valor de um header (nome sem diferenciar maiúsculas), decodificado como latin1, igual ao node:http. */
   header(conn: number, seq: number, name: string): string | undefined;
   /** Todos os headers como lista plana: [nome1, valor1, nome2, valor2, ...], nomes em minúsculas. */

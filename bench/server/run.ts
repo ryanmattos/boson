@@ -52,6 +52,8 @@ interface Row {
   latencyP99: number;
   throughputMBs: number;
   cpuPercent: number;
+  /** Microssegundos de CPU do servidor por request: não depende de o gerador estar saturado. */
+  cpuMicrosPerReq: number;
   peakRssMB: number;
   errors: number;
   non2xx: number;
@@ -164,6 +166,7 @@ async function measure(target: string, scenarioName: string): Promise<Row | unde
       latencyP99: result.latency.p99,
       throughputMBs: result.throughput.average / 1024 / 1024,
       cpuPercent: (cpuMicros / wallMicros) * 100,
+      cpuMicrosPerReq: cpuMicros / Math.max(1, result.requests.total),
       peakRssMB: peakRss / 1024 / 1024,
       errors: result.errors + result.timeouts,
       non2xx: result.non2xx,
@@ -182,13 +185,13 @@ function table(rows: readonly Row[], scenarioName: string): string {
   const lines = [
     `### ${scenarioName}`,
     '',
-    '| alvo | req/s | rel. | p50 (ms) | p99 (ms) | MB/s | CPU % | RSS pico (MB) | erros | CPU gerador % |',
-    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    '| alvo | req/s | rel. | p50 (ms) | p99 (ms) | MB/s | CPU % | µs CPU/req | RSS pico (MB) | erros | CPU gerador % |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
     ...[...rows]
       .sort((a, b) => b.reqPerSec - a.reqPerSec)
       .map(
         (r) =>
-          `| ${r.target} | ${fmt(r.reqPerSec)} | ${fmt((r.reqPerSec / best) * 100)}% | ${fmt(r.latencyP50, 2)} | ${fmt(r.latencyP99, 2)} | ${fmt(r.throughputMBs, 1)} | ${fmt(r.cpuPercent)} | ${fmt(r.peakRssMB, 1)} | ${r.errors + r.non2xx} | ${fmt(r.loaderCpuPercent)} |`,
+          `| ${r.target} | ${fmt(r.reqPerSec)} | ${fmt((r.reqPerSec / best) * 100)}% | ${fmt(r.latencyP50, 2)} | ${fmt(r.latencyP99, 2)} | ${fmt(r.throughputMBs, 1)} | ${fmt(r.cpuPercent)} | ${fmt(r.cpuMicrosPerReq, 2)} | ${fmt(r.peakRssMB, 1)} | ${r.errors + r.non2xx} | ${fmt(r.loaderCpuPercent)} |`,
       ),
     '',
   ];
@@ -211,6 +214,11 @@ console.log(
     `${cfg.workers} workers no gerador, mediana de ${cfg.runs} rodada(s)\n`,
 );
 
+const nodeMajor = Number(process.versions.node.split('.')[0]);
+if (nodeMajor < 26) {
+  console.log(`Aviso: rodando no Node ${process.version}; o projeto usa o Node 26 (veja .nvmrc). Resultados não são comparáveis.\n`);
+}
+
 const rows: Row[] = [];
 for (const scenarioName of cfg.scenarios) {
   for (const target of cfg.targets) {
@@ -222,7 +230,9 @@ for (const scenarioName of cfg.scenarios) {
         continue;
       }
       rows.push(row);
-      console.log(`${fmt(row.reqPerSec).padStart(9)} req/s  p99 ${fmt(row.latencyP99, 2)} ms`);
+      console.log(
+        `${fmt(row.reqPerSec).padStart(9)} req/s  p99 ${fmt(row.latencyP99, 2)} ms  ${fmt(row.cpuMicrosPerReq, 2)} µs CPU/req`,
+      );
     } catch (err) {
       console.log(`pulado: ${(err as Error).message.split('\n')[0]}`);
     }
